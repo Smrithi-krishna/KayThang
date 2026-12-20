@@ -208,7 +208,7 @@ DECLARE
     previous_status text;
 BEGIN
     SELECT status INTO current_status FROM public.publications
-    WHERE id = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
     SELECT status INTO previous_status FROM public.publications
     WHERE id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
     IF current_status <> 'published' OR previous_status <> 'superseded' THEN
