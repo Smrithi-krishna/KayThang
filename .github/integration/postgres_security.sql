@@ -212,10 +212,12 @@ $$;
 RESET ROLE;
 
 -- Mutating the publication hash makes the stored restore review stale.
-SET LOCAL ROLE service_role;
+-- This is test fixture maintenance, so use the privileged PostgreSQL setup role.
+RESET ROLE;
 UPDATE public.publications
 SET sha256 = repeat('c', 64)
 WHERE id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+SET LOCAL ROLE service_role;
 DO $$
 BEGIN
     BEGIN
@@ -247,10 +249,11 @@ END
 $$;
 
 -- A new review for the current hash permits the restore.
-SET LOCAL ROLE service_role;
+RESET ROLE;
 UPDATE public.publications
 SET sha256 = repeat('b', 64)
 WHERE id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+SET LOCAL ROLE service_role;
 SELECT * FROM public.review_restore_publication(
     'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', repeat('b', 64),
     '11111111-1111-4111-8111-111111111111'
