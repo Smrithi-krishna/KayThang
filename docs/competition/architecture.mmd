@@ -1,0 +1,15 @@
+flowchart LR
+    Visitor[Public visitor / phone camera] -->|Scan stable QR| Page[Public notice webpage]
+    Page -->|React/Vite static assets| CF[Cloudflare Pages target]
+    Page -->|GET latest metadata, no-store| API[FastAPI API]
+    API -->|Read latest published row| DB[(Supabase PostgreSQL)]
+    API -->|Create 5-minute signed view/download links| Storage[(Private Supabase Storage)]
+    Visitor -->|Open or download signed PDF| Storage
+    API -->|QR destination from PUBLIC_NOTICE_URL| QR[Printable 300 dpi QR PNG]
+
+    Staff[Authorized staff] -->|Sign in with public Supabase key| Auth[Supabase Auth]
+    Staff -->|Bearer token + PDF upload| API
+    API -->|Verify token and staff app_metadata| Auth
+    API -->|Validate PDF, upload privately, insert pending metadata| Storage
+    API -->|Review/publish/restore RPC| DB
+    Staff -->|Private preview and confirm| API

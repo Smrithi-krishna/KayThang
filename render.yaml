@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: kaithangu-api
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers
+    healthCheckPath: /api/health
+    autoDeployTrigger: "off"
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: SUPABASE_STORAGE_BUCKET
+        value: kaithangu-notices
+      - key: MAX_PDF_SIZE_BYTES
+        value: "10485760"
+      - key: SIGNED_URL_TTL_SECONDS
+        value: "300"
+      - key: PUBLICATION_OFFICE_NAME
+        value: Kaithangu MVD Office
+      - key: PUBLIC_NOTICE_URL
+        sync: false
+      - key: FRONTEND_ORIGINS
+        sync: false
