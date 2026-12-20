@@ -7,13 +7,14 @@ from unittest.mock import MagicMock
 import httpx
 from PIL import Image
 from pypdf import PdfWriter
+from pypdf.generic import DictionaryObject, NameObject, TextStringObject
 import pytest
 from fastapi.testclient import TestClient
 from postgrest.exceptions import APIError
 from storage3.utils import StorageException
 from supabase_auth.errors import AuthApiError
 
-from app.config import get_frontend_origins, get_supabase_client
+from app.config import get_frontend_origins, get_public_notice_url, get_supabase_client
 from app.main import app
 from app.qr_routes import create_public_notice_qr
 
@@ -22,6 +23,30 @@ def _create_valid_pdf(title=None):
     writer.add_blank_page(width=612, height=792)
     if title:
         writer.add_metadata({"/Title": title})
+    contents = BytesIO()
+    writer.write(contents)
+    return contents.getvalue()
+
+
+def _create_restricted_pdf(feature):
+    writer = PdfWriter()
+    writer.add_blank_page(width=612, height=792)
+    if feature == "javascript":
+        writer._root_object[NameObject("/OpenAction")] = DictionaryObject(
+            {
+                NameObject("/S"): NameObject("/JavaScript"),
+                NameObject("/JS"): TextStringObject("app.alert('blocked')"),
+            }
+        )
+    elif feature == "launch":
+        writer._root_object[NameObject("/OpenAction")] = DictionaryObject(
+            {
+                NameObject("/S"): NameObject("/Launch"),
+                NameObject("/F"): TextStringObject("blocked.exe"),
+            }
+        )
+    elif feature == "embedded_file":
+        writer.add_attachment("blocked.txt", b"blocked")
     contents = BytesIO()
     writer.write(contents)
     return contents.getvalue()
@@ -155,6 +180,32 @@ def test_production_accepts_configured_https_origins(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize("url", ["http://notices.example.test/kaithangu", "https://localhost/kaithangu"])
+def test_production_rejects_insecure_or_local_public_notice_url(monkeypatch, url):
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("PUBLIC_NOTICE_URL", url)
+
+    with pytest.raises(ValueError, match="stable public webpage URL"):
+        get_public_notice_url()
+
+
+def test_production_accepts_https_public_notice_url(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("PUBLIC_NOTICE_URL", "https://notices.example.test/kaithangu")
+
+    assert get_public_notice_url() == "https://notices.example.test/kaithangu"
+
+
+@pytest.mark.parametrize("url", ["http://project.supabase.co", "https://localhost"])
+def test_production_rejects_insecure_or_local_supabase_url(monkeypatch, url):
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("SUPABASE_URL", url)
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "test-key")
+
+    with pytest.raises(ValueError, match="SUPABASE_URL"):
+        get_supabase_client()
+
+
 def test_readiness_requires_database_and_private_storage(api):
     client, supabase = api
 
@@ -228,6 +279,18 @@ def test_rejects_invalid_pdf_files(api, content, filename, content_type, expecte
     response = _upload(client, content, filename, content_type)
 
     assert response.status_code == expected_status
+    supabase.storage.from_.return_value.upload.assert_not_called()
+    supabase.table.return_value.insert.assert_not_called()
+
+
+@pytest.mark.parametrize("feature", ["javascript", "launch", "embedded_file"])
+def test_rejects_pdf_active_content_and_embedded_files(api, feature):
+    client, supabase = api
+
+    response = _upload(client, _create_restricted_pdf(feature))
+
+    assert response.status_code == 415
+    assert "cannot be published" in response.json()["detail"]
     supabase.storage.from_.return_value.upload.assert_not_called()
     supabase.table.return_value.insert.assert_not_called()
 
@@ -416,7 +479,13 @@ def test_staff_can_stage_review_publish_and_read_a_notice(api, monkeypatch):
     (
         supabase.table.return_value.select.return_value.eq.return_value.limit
         .return_value.execute.return_value
-    ).data = [{"id": PUBLICATION_ID, "storage_path": f"{PUBLICATION_ID}.pdf"}]
+    ).data = [
+        {
+            "id": PUBLICATION_ID,
+            "status": "pending_review",
+            "storage_path": f"{PUBLICATION_ID}.pdf",
+        }
+    ]
     (
         supabase.table.return_value.select.return_value.eq.return_value.order
         .return_value.limit.return_value.execute.return_value
@@ -773,6 +842,10 @@ def test_previous_publication_can_be_restored_after_storage_check(api):
             "status": "superseded",
             "storage_path": "previous-version.pdf",
             "sha256": hashlib.sha256(VALID_PDF).hexdigest(),
+            "previewed_by": STAFF_ID,
+            "previewed_at": "2026-12-20T11:00:00+00:00",
+            "reviewed_by": STAFF_ID,
+            "reviewed_at": "2026-12-20T11:01:00+00:00",
         }
     ]
     supabase.rpc.return_value.execute.return_value.data = [restored]
@@ -807,6 +880,10 @@ def test_restore_does_not_publish_when_previous_pdf_is_unavailable(api):
             "status": "superseded",
             "storage_path": "missing-previous-version.pdf",
             "sha256": hashlib.sha256(VALID_PDF).hexdigest(),
+            "previewed_by": STAFF_ID,
+            "previewed_at": "2026-12-20T11:00:00+00:00",
+            "reviewed_by": STAFF_ID,
+            "reviewed_at": "2026-12-20T11:01:00+00:00",
         }
     ]
     supabase.storage.from_.return_value.download.side_effect = StorageException(
@@ -819,6 +896,64 @@ def test_restore_does_not_publish_when_previous_pdf_is_unavailable(api):
     )
 
     assert response.status_code == 502
+    supabase.rpc.assert_not_called()
+
+
+def test_restore_requires_preview_and_review_acknowledgements(api):
+    client, supabase = api
+    (
+        supabase.table.return_value.select.return_value.eq.return_value.limit
+        .return_value.execute.return_value
+    ).data = [
+        {
+            "id": PUBLICATION_ID,
+            "status": "superseded",
+            "storage_path": "previous-version.pdf",
+            "sha256": hashlib.sha256(VALID_PDF).hexdigest(),
+            "previewed_by": None,
+            "previewed_at": None,
+            "reviewed_by": STAFF_ID,
+            "reviewed_at": "2026-12-20T11:01:00+00:00",
+        }
+    ]
+
+    response = client.post(
+        f"/api/staff/publications/{PUBLICATION_ID}/restore",
+        headers={"Authorization": "Bearer valid-staff-token"},
+    )
+
+    assert response.status_code == 409
+    assert "preview acknowledgement" in response.json()["detail"]
+    supabase.storage.from_.return_value.download.assert_not_called()
+    supabase.rpc.assert_not_called()
+
+
+def test_restore_rejects_acknowledgement_from_another_staff_member(api):
+    client, supabase = api
+    (
+        supabase.table.return_value.select.return_value.eq.return_value.limit
+        .return_value.execute.return_value
+    ).data = [
+        {
+            "id": PUBLICATION_ID,
+            "status": "superseded",
+            "storage_path": "previous-version.pdf",
+            "sha256": hashlib.sha256(VALID_PDF).hexdigest(),
+            "previewed_by": "6f3a2eb8-cf7e-45bd-a2ea-937565c59f8b",
+            "previewed_at": "2026-12-20T11:00:00+00:00",
+            "reviewed_by": STAFF_ID,
+            "reviewed_at": "2026-12-20T11:01:00+00:00",
+        }
+    ]
+
+    response = client.post(
+        f"/api/staff/publications/{PUBLICATION_ID}/restore",
+        headers={"Authorization": "Bearer valid-staff-token"},
+    )
+
+    assert response.status_code == 403
+    assert "another staff member" in response.json()["detail"]
+    supabase.storage.from_.return_value.download.assert_not_called()
     supabase.rpc.assert_not_called()
 
 
@@ -844,6 +979,10 @@ def test_restore_rejects_missing_or_hash_mismatched_pdf_without_publishing(
             "status": "superseded",
             "storage_path": "previous-version.pdf",
             "sha256": expected_hash,
+            "previewed_by": STAFF_ID,
+            "previewed_at": "2026-12-20T11:00:00+00:00",
+            "reviewed_by": STAFF_ID,
+            "reviewed_at": "2026-12-20T11:01:00+00:00",
         }
     ]
     supabase.storage.from_.return_value.download.return_value = downloaded
@@ -868,6 +1007,10 @@ def test_restore_rejects_storage_error_without_publishing(api):
             "status": "superseded",
             "storage_path": "previous-version.pdf",
             "sha256": hashlib.sha256(VALID_PDF).hexdigest(),
+            "previewed_by": STAFF_ID,
+            "previewed_at": "2026-12-20T11:00:00+00:00",
+            "reviewed_by": STAFF_ID,
+            "reviewed_at": "2026-12-20T11:01:00+00:00",
         }
     ]
     supabase.storage.from_.return_value.download.side_effect = StorageException(

@@ -16,6 +16,8 @@ def _create_supabase_client(url: str, service_role_key: str) -> Client:
 def get_supabase_client() -> Client | None:
     url = os.getenv("SUPABASE_URL", "").strip()
     service_role_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+    if url:
+        _validate_production_supabase_url(url)
     if not url or not service_role_key:
         return None
     return _create_supabase_client(url, service_role_key)
@@ -51,6 +53,31 @@ def get_publication_office_name() -> str:
 
 def is_production() -> bool:
     return os.getenv("APP_ENV", "development").strip().lower() == "production"
+
+
+def _validate_production_supabase_url(value: str) -> None:
+    if not is_production():
+        return
+
+    try:
+        parsed = urlparse(value)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError as error:
+        raise ValueError("Production SUPABASE_URL must be a valid HTTPS URL.") from error
+
+    if (
+        parsed.scheme != "https"
+        or not hostname
+        or hostname in {"localhost", "127.0.0.1", "::1"}
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in {"", "/"}
+        or parsed.query
+        or parsed.fragment
+        or (port is not None and not 1 <= port <= 65535)
+    ):
+        raise ValueError("Production SUPABASE_URL must be a valid HTTPS URL.")
 
 
 def get_frontend_origins() -> list[str]:
@@ -125,6 +152,10 @@ def get_public_notice_url() -> str:
         or (
             parsed.scheme != "https"
             and hostname not in local_hosts
+        )
+        or (
+            is_production()
+            and (parsed.scheme != "https" or hostname in local_hosts)
         )
     ):
         raise ValueError(

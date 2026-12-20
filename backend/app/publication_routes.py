@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, Upl
 from postgrest.exceptions import APIError
 from pypdf import PdfReader
 from pypdf.errors import PyPdfError
+from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject
 from storage3.utils import StorageException
 from supabase import Client
 
@@ -28,6 +29,38 @@ router = APIRouter()
 PDF_SIGNATURE = b"%PDF-"
 PDF_EOF = b"%%EOF"
 DATABASE_TABLE = "publications"
+FORBIDDEN_PDF_NAMES = {
+    "/JavaScript",
+    "/JS",
+    "/OpenAction",
+    "/Launch",
+    "/EmbeddedFile",
+    "/EmbeddedFiles",
+    "/FileAttachment",
+}
+
+
+def _pdf_contains_active_content(reader: PdfReader) -> bool:
+    visited: set[tuple[int, int]] = set()
+
+    def visit(value) -> bool:
+        if isinstance(value, IndirectObject):
+            reference = (value.idnum, value.generation)
+            if reference in visited:
+                return False
+            visited.add(reference)
+            value = value.get_object()
+
+        if isinstance(value, DictionaryObject):
+            for key, child in value.items():
+                if str(key) in FORBIDDEN_PDF_NAMES or visit(child):
+                    return True
+            return False
+        if isinstance(value, ArrayObject):
+            return any(visit(child) for child in value)
+        return str(value) in FORBIDDEN_PDF_NAMES
+
+    return visit(reader.trailer)
 
 
 def _require_client(client: Client | None) -> Client:
@@ -98,6 +131,14 @@ def _validate_pdf(
                 detail="Password-protected PDF files cannot be published.",
             )
         len(reader.pages)
+        if _pdf_contains_active_content(reader):
+            raise HTTPException(
+                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                detail=(
+                    "PDFs containing JavaScript, automatic actions, launch actions, "
+                    "or embedded files cannot be published."
+                ),
+            )
     except (PyPdfError, ValueError) as error:
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
@@ -379,7 +420,10 @@ def publish_publication(
         if error.code in {"23505", "23514"}:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="This publication is no longer awaiting review.",
+                detail=(
+                    "This publication cannot be published until the same authorised "
+                    "staff member has successfully previewed and reviewed it."
+                ),
             ) from error
         raise _api_failure("Could not publish the staged notice.", error) from error
     except httpx.HTTPError as error:
@@ -404,7 +448,10 @@ def restore_publication(
     try:
         response = (
             supabase.table(DATABASE_TABLE)
-            .select("id,status,storage_path,sha256")
+            .select(
+                "id,status,storage_path,sha256,"
+                "previewed_by,previewed_at,reviewed_by,reviewed_at"
+            )
             .eq("id", str(publication_id))
             .limit(1)
             .execute()
@@ -424,6 +471,26 @@ def restore_publication(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Only a previous publication can be restored.",
+        )
+    if not previous.get("previewed_at"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Restore requires a successful preview acknowledgement.",
+        )
+    if previous.get("previewed_by") != staff.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="The preview acknowledgement belongs to another staff member.",
+        )
+    if not previous.get("reviewed_at"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Restore requires a review acknowledgement.",
+        )
+    if previous.get("reviewed_by") != staff.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="The review acknowledgement belongs to another staff member.",
         )
 
     _download_and_verify_pdf(
@@ -453,7 +520,10 @@ def restore_publication(
         if error.code in {"23505", "23514"}:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="This publication can no longer be restored.",
+                detail=(
+                    "This publication cannot be restored until the same authorised "
+                    "staff member has previewed and reviewed it."
+                ),
             ) from error
         raise _api_failure("Could not restore the previous notice.", error) from error
     except httpx.HTTPError as error:
@@ -497,7 +567,10 @@ def review_publication(
         if error.code in {"23505", "23514"}:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="This publication is no longer awaiting review.",
+                detail=(
+                    "This publication cannot be reviewed until the same authorised "
+                    "staff member has successfully previewed it."
+                ),
             ) from error
         raise _api_failure("Could not record the publication review.", error) from error
     except httpx.HTTPError as error:
@@ -522,7 +595,7 @@ def preview_staged_publication(
     try:
         response = (
             supabase.table(DATABASE_TABLE)
-            .select("id,storage_path")
+            .select("id,status,storage_path")
             .eq("id", str(publication_id))
             .limit(1)
             .execute()
@@ -537,6 +610,8 @@ def preview_staged_publication(
             detail="The publication was not found.",
         )
     pdf_url = _signed_url(supabase, records[0]["storage_path"])
+    if records[0].get("status") != "pending_review":
+        return {"pdf_url": pdf_url}
     try:
         supabase.rpc(
             "record_publication_preview",
@@ -555,6 +630,11 @@ def preview_staged_publication(
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="This account is not authorised to preview notices.",
+            ) from error
+        if error.code == "23514":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Preview acknowledgement is only valid for pending_review publications.",
             ) from error
         raise _api_failure("Could not record the successful PDF preview.", error) from error
     except httpx.HTTPError as error:
