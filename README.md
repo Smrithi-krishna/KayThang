@@ -18,7 +18,7 @@ The API is available at `http://localhost:8000`. Its health endpoint is `http://
 
 For staff uploads and live public notices, copy `backend/.env.example` to `backend/.env` and set `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` on the server only. Set `PUBLIC_NOTICE_URL` to the approved, stable public webpage URL (for local development, `http://localhost:5173/` is allowed). It must be a webpage URL, not a PDF, storage object, or signed link. Keep it unchanged when publishing new notices; only an approved domain migration should require changing it and issuing a replacement QR. Set `FRONTEND_ORIGINS` to the comma-separated approved frontend origins in deployment; local Vite origins are the default. Never put the service-role key in the frontend.
 
-Apply `backend/migrations/001_publications.sql` and `backend/migrations/002_publication_restoration.sql` in order before using the publication API. The migrations create the publication table, transactional publication and restoration functions, immutable publication-event records, and private PDF bucket. The configured staff user's Supabase `app_metadata.staff` value must be `true`. `GET /api/publications/latest` returns the latest published metadata and short-lived PDF links with cache-prevention headers. `GET /api/public/qr` reports the configured QR destination; `/api/public/qr.png` serves the print-ready PNG and `/api/public/qr.png/download` downloads it.
+Apply `backend/migrations/001_publications.sql` through `backend/migrations/008_restore_audit_write_permissions.sql` in order before using the publication API. The migrations create the publication table, transactional publication and restoration functions, immutable publication-event records, and private PDF bucket, then restrict direct writes to the restore-review and publication-event tables. The configured staff user's Supabase `app_metadata.staff` value must be `true`. `GET /api/publications/latest` returns the latest published metadata and short-lived PDF links with cache-prevention headers. `GET /api/public/qr` reports the configured QR destination; `/api/public/qr.png` serves the print-ready PNG and `/api/public/qr.png/download` downloads it.
 
 ## Frontend
 
@@ -83,7 +83,7 @@ Set the `sync: false` values in Render's dashboard; secret values are not stored
 In a dedicated prototype Supabase project:
 
 1. Disable public Auth sign-ups and provision only approved staff accounts; set staff authorization in server-managed `app_metadata`.
-2. Apply `backend/migrations/001_publications.sql`, then `backend/migrations/002_publication_restoration.sql`, using the Supabase SQL editor or an approved migration process.
+2. Apply migrations `backend/migrations/001_publications.sql` through `backend/migrations/008_restore_audit_write_permissions.sql` in order, using the Supabase SQL editor or an approved migration process.
 3. Verify `kaithangu-notices` is private, PDF-only, and limited to the configured upload size. Confirm the publication table's RLS and function grants after migration.
 4. Put the project URL and service-role key only in Render's environment settings. Use a public publishable/anon key in Cloudflare Pages.
 5. Before enabling staff workflow, check `https://<render-service>/api/health` and `/api/ready`, then test a synthetic PDF from upload through public view, download, and restoration.
