@@ -205,13 +205,18 @@ RESET ROLE;
 DO $$
 DECLARE
     current_status text;
+    original_status text;
     previous_status text;
 BEGIN
     SELECT status INTO current_status FROM public.publications
+    WHERE id = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    SELECT status INTO original_status FROM public.publications
     WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
     SELECT status INTO previous_status FROM public.publications
     WHERE id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
-    IF current_status <> 'published' OR previous_status <> 'superseded' THEN
+    IF current_status <> 'published'
+       OR original_status <> 'superseded'
+       OR previous_status <> 'superseded' THEN
         RAISE EXCEPTION 'failed restore changed the current publication';
     END IF;
 END
