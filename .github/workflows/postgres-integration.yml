@@ -44,6 +44,7 @@ jobs:
           psql --host=localhost --username=postgres --dbname=kaithangu_integration --set=ON_ERROR_STOP=1 --file=backend/migrations/006_publication_write_permissions.sql
           psql --host=localhost --username=postgres --dbname=kaithangu_integration --set=ON_ERROR_STOP=1 --file=backend/migrations/007_restore_review_and_pdf_security.sql
           psql --host=localhost --username=postgres --dbname=kaithangu_integration --set=ON_ERROR_STOP=1 --file=backend/migrations/008_restore_audit_write_permissions.sql
+          psql --host=localhost --username=postgres --dbname=kaithangu_integration --set=ON_ERROR_STOP=1 --file=backend/migrations/009_allow_abandoned_restore_preview_replacement.sql
       - name: Run PostgreSQL security scenarios
         env:
           PGPASSWORD: integration-only-password

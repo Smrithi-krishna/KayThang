@@ -64,6 +64,7 @@ def _create_restricted_pdf(feature):
 VALID_PDF = _create_valid_pdf()
 ANOTHER_VALID_PDF = _create_valid_pdf("Another notice")
 STAFF_ID = "45e83274-46e8-4a2d-b710-5fb684f99df7"
+OTHER_STAFF_ID = "9d4b4d2e-2ea6-4f91-9d8a-37a7b0e8e6d4"
 PUBLICATION_ID = "a1078e9e-6a02-4c9c-9e83-0b8784e19887"
 
 
@@ -937,6 +938,90 @@ def test_previous_publication_can_be_restored_after_storage_check(api):
         "acknowledge_restore_publication",
         "restore_publication",
     ]
+
+
+def test_cancelled_restore_preview_can_be_replaced_by_another_staff_member(api):
+    client, supabase = api
+    expected_hash = hashlib.sha256(VALID_PDF).hexdigest()
+    (
+        supabase.table.return_value.select.return_value.eq.return_value.limit
+        .return_value.execute.return_value
+    ).data = [
+        {
+            "id": PUBLICATION_ID,
+            "status": "superseded",
+            "storage_path": "previous-version.pdf",
+            "sha256": expected_hash,
+        }
+    ]
+    supabase.storage.from_.return_value.download.return_value = VALID_PDF
+    restored = {
+        "id": PUBLICATION_ID,
+        "title": "Previous notice",
+        "office_name": "Test office",
+        "original_filename": "previous.pdf",
+        "file_size": len(VALID_PDF),
+        "sha256": expected_hash,
+        "status": "published",
+        "uploaded_by": STAFF_ID,
+        "uploaded_at": "2026-12-20T10:00:00+00:00",
+        "published_by": OTHER_STAFF_ID,
+        "published_at": "2026-12-20T11:00:00+00:00",
+    }
+    supabase.rpc.side_effect = lambda function_name, arguments: SimpleNamespace(
+        execute=lambda: SimpleNamespace(
+            data=[restored]
+            if function_name == "restore_publication"
+            else [{
+                "publication_id": PUBLICATION_ID,
+                "publication_sha256": expected_hash,
+                "previewed_by": arguments["p_staff_id"],
+                "reviewed_by": arguments["p_staff_id"]
+                if function_name == "acknowledge_restore_publication"
+                else None,
+            }]
+        )
+    )
+
+    first_preview = client.get(
+        f"/api/staff/publications/{PUBLICATION_ID}/restore-review/preview",
+        headers={"Authorization": "Bearer valid-staff-token"},
+    )
+    # The first staff member abandons the preview before acknowledging it.
+    supabase.auth.get_user.return_value.user.id = OTHER_STAFF_ID
+    second_preview = client.get(
+        f"/api/staff/publications/{PUBLICATION_ID}/restore-review/preview",
+        headers={"Authorization": "Bearer valid-staff-token"},
+    )
+    acknowledgement = client.post(
+        f"/api/staff/publications/{PUBLICATION_ID}/restore-review",
+        headers={"Authorization": "Bearer valid-staff-token"},
+    )
+    restored_response = client.post(
+        f"/api/staff/publications/{PUBLICATION_ID}/restore",
+        headers={"Authorization": "Bearer valid-staff-token"},
+    )
+
+    assert first_preview.status_code == 200
+    assert second_preview.status_code == 200
+    assert acknowledgement.status_code == 200
+    assert restored_response.status_code == 200
+    preview_calls = [
+        call for call in supabase.rpc.call_args_list
+        if call.args[0] == "preview_restore_publication"
+    ]
+    assert [call.args[1]["p_staff_id"] for call in preview_calls] == [
+        STAFF_ID,
+        OTHER_STAFF_ID,
+    ]
+    assert supabase.rpc.call_args_list[-2].args == (
+        "acknowledge_restore_publication",
+        {
+            "p_publication_id": PUBLICATION_ID,
+            "p_publication_sha256": expected_hash,
+            "p_staff_id": OTHER_STAFF_ID,
+        },
+    )
 
 
 def test_restore_does_not_publish_when_previous_pdf_is_unavailable(api):
