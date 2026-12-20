@@ -30,23 +30,32 @@ def _create_valid_pdf(title=None):
 
 def _create_restricted_pdf(feature):
     writer = PdfWriter()
-    writer.add_blank_page(width=612, height=792)
-    if feature == "javascript":
-        writer._root_object[NameObject("/OpenAction")] = DictionaryObject(
+    page = writer.add_blank_page(width=612, height=792)
+    if feature in {"javascript", "launch", "submit_form", "gotoe", "import_data"}:
+        action_name = {
+            "javascript": "/JavaScript",
+            "launch": "/Launch",
+            "submit_form": "/SubmitForm",
+            "gotoe": "/GoToE",
+            "import_data": "/ImportData",
+        }[feature]
+        page[NameObject("/A")] = DictionaryObject(
             {
-                NameObject("/S"): NameObject("/JavaScript"),
-                NameObject("/JS"): TextStringObject("app.alert('blocked')"),
+                NameObject("/S"): NameObject(action_name),
+                NameObject("/JS"): TextStringObject("blocked"),
             }
         )
-    elif feature == "launch":
-        writer._root_object[NameObject("/OpenAction")] = DictionaryObject(
-            {
-                NameObject("/S"): NameObject("/Launch"),
-                NameObject("/F"): TextStringObject("blocked.exe"),
-            }
-        )
+    elif feature == "open_action":
+        writer._root_object[NameObject("/OpenAction")] = TextStringObject("blocked")
     elif feature == "embedded_file":
         writer.add_attachment("blocked.txt", b"blocked")
+    elif feature in {"xfa", "associated_files", "rich_media"}:
+        key = {
+            "xfa": "/XFA",
+            "associated_files": "/AF",
+            "rich_media": "/RichMedia",
+        }[feature]
+        writer._root_object[NameObject(key)] = TextStringObject("blocked")
     contents = BytesIO()
     writer.write(contents)
     return contents.getvalue()
@@ -304,14 +313,20 @@ def test_rejects_invalid_pdf_files(api, content, filename, content_type, expecte
     supabase.rpc.assert_not_called()
 
 
-@pytest.mark.parametrize("feature", ["javascript", "launch", "embedded_file"])
+@pytest.mark.parametrize(
+    "feature",
+    [
+        "javascript", "launch", "open_action", "submit_form", "gotoe",
+        "import_data", "xfa", "associated_files", "embedded_file", "rich_media",
+    ],
+)
 def test_rejects_pdf_active_content_and_embedded_files(api, feature):
     client, supabase = api
 
     response = _upload(client, _create_restricted_pdf(feature))
 
     assert response.status_code == 415
-    assert "cannot be published" in response.json()["detail"]
+    assert "unsupported active-content" in response.json()["detail"]
     supabase.storage.from_.return_value.upload.assert_not_called()
     supabase.rpc.assert_not_called()
 
@@ -390,6 +405,8 @@ def test_staff_endpoints_require_a_bearer_token(api):
         ("GET", f"/api/staff/publications/{PUBLICATION_ID}/preview"),
         ("POST", f"/api/staff/publications/{PUBLICATION_ID}/review"),
         ("POST", f"/api/staff/publications/{PUBLICATION_ID}/publish"),
+        ("GET", f"/api/staff/publications/{PUBLICATION_ID}/restore-review/preview"),
+        ("POST", f"/api/staff/publications/{PUBLICATION_ID}/restore-review"),
         ("POST", f"/api/staff/publications/{PUBLICATION_ID}/restore"),
     ]
 
@@ -871,14 +888,42 @@ def test_previous_publication_can_be_restored_after_storage_check(api):
             "reviewed_at": "2026-12-20T11:01:00+00:00",
         }
     ]
-    supabase.rpc.return_value.execute.return_value.data = [restored]
     supabase.storage.from_.return_value.download.return_value = VALID_PDF
 
+    restore_review = {
+        "publication_id": PUBLICATION_ID,
+        "publication_sha256": hashlib.sha256(VALID_PDF).hexdigest(),
+        "previewed_by": STAFF_ID,
+        "previewed_at": "2026-12-20T11:00:00+00:00",
+        "reviewed_by": STAFF_ID,
+        "reviewed_at": "2026-12-20T11:01:00+00:00",
+    }
+
+    def rpc_response(function_name, arguments):
+        record = restore_review if function_name in {
+            "preview_restore_publication",
+            "acknowledge_restore_publication",
+        } else restored
+        return SimpleNamespace(execute=lambda: SimpleNamespace(data=[record]))
+
+    supabase.rpc.side_effect = rpc_response
+
+    preview_response = client.get(
+        f"/api/staff/publications/{PUBLICATION_ID}/restore-review/preview",
+        headers={"Authorization": "Bearer valid-staff-token"},
+    )
+    acknowledgement_response = client.post(
+        f"/api/staff/publications/{PUBLICATION_ID}/restore-review",
+        headers={"Authorization": "Bearer valid-staff-token"},
+    )
     response = client.post(
         f"/api/staff/publications/{PUBLICATION_ID}/restore",
         headers={"Authorization": "Bearer valid-staff-token"},
     )
 
+    assert preview_response.status_code == 200
+    assert preview_response.json()["pdf_url"].startswith("https://storage.example.test/signed/")
+    assert acknowledgement_response.status_code == 200
     assert response.status_code == 200
     assert response.json()["id"] == PUBLICATION_ID
     assert response.json()["status"] == "published"
@@ -886,10 +931,12 @@ def test_previous_publication_can_be_restored_after_storage_check(api):
         supabase.storage.from_.return_value.download.call_args.args[0]
         == "previous-version.pdf"
     )
-    supabase.rpc.assert_called_once_with(
+    assert supabase.rpc.call_count == 3
+    assert [call.args[0] for call in supabase.rpc.call_args_list] == [
+        "preview_restore_publication",
+        "acknowledge_restore_publication",
         "restore_publication",
-        {"p_publication_id": PUBLICATION_ID, "p_staff_id": STAFF_ID},
-    )
+    ]
 
 
 def test_restore_does_not_publish_when_previous_pdf_is_unavailable(api):
@@ -922,7 +969,7 @@ def test_restore_does_not_publish_when_previous_pdf_is_unavailable(api):
     supabase.rpc.assert_not_called()
 
 
-def test_restore_requires_preview_and_review_acknowledgements(api):
+def test_restore_acknowledgement_requires_fresh_preview(api):
     client, supabase = api
     (
         supabase.table.return_value.select.return_value.eq.return_value.limit
@@ -933,25 +980,31 @@ def test_restore_requires_preview_and_review_acknowledgements(api):
             "status": "superseded",
             "storage_path": "previous-version.pdf",
             "sha256": hashlib.sha256(VALID_PDF).hexdigest(),
-            "previewed_by": None,
-            "previewed_at": None,
-            "reviewed_by": STAFF_ID,
-            "reviewed_at": "2026-12-20T11:01:00+00:00",
         }
     ]
+    supabase.storage.from_.return_value.download.return_value = VALID_PDF
+    supabase.rpc.return_value.execute.side_effect = APIError(
+        {"message": "A fresh restore preview is required before acknowledgement", "code": "23514"}
+    )
 
     response = client.post(
-        f"/api/staff/publications/{PUBLICATION_ID}/restore",
+        f"/api/staff/publications/{PUBLICATION_ID}/restore-review",
         headers={"Authorization": "Bearer valid-staff-token"},
     )
 
     assert response.status_code == 409
-    assert "preview acknowledgement" in response.json()["detail"]
-    supabase.storage.from_.return_value.download.assert_not_called()
-    supabase.rpc.assert_not_called()
+    assert "fresh restore preview" in response.json()["detail"]
+    supabase.rpc.assert_called_once_with(
+        "acknowledge_restore_publication",
+        {
+            "p_publication_id": PUBLICATION_ID,
+            "p_publication_sha256": hashlib.sha256(VALID_PDF).hexdigest(),
+            "p_staff_id": STAFF_ID,
+        },
+    )
 
 
-def test_restore_rejects_acknowledgement_from_another_staff_member(api):
+def test_restore_acknowledgement_rejects_another_staff_member(api):
     client, supabase = api
     (
         supabase.table.return_value.select.return_value.eq.return_value.limit
@@ -962,22 +1015,20 @@ def test_restore_rejects_acknowledgement_from_another_staff_member(api):
             "status": "superseded",
             "storage_path": "previous-version.pdf",
             "sha256": hashlib.sha256(VALID_PDF).hexdigest(),
-            "previewed_by": "6f3a2eb8-cf7e-45bd-a2ea-937565c59f8b",
-            "previewed_at": "2026-12-20T11:00:00+00:00",
-            "reviewed_by": STAFF_ID,
-            "reviewed_at": "2026-12-20T11:01:00+00:00",
         }
     ]
+    supabase.storage.from_.return_value.download.return_value = VALID_PDF
+    supabase.rpc.return_value.execute.side_effect = APIError(
+        {"message": "The restore review belongs to another staff member", "code": "23514"}
+    )
 
     response = client.post(
-        f"/api/staff/publications/{PUBLICATION_ID}/restore",
+        f"/api/staff/publications/{PUBLICATION_ID}/restore-review",
         headers={"Authorization": "Bearer valid-staff-token"},
     )
 
-    assert response.status_code == 403
-    assert "another staff member" in response.json()["detail"]
-    supabase.storage.from_.return_value.download.assert_not_called()
-    supabase.rpc.assert_not_called()
+    assert response.status_code == 409
+    assert "same staff member" in response.json()["detail"]
 
 
 @pytest.mark.parametrize(

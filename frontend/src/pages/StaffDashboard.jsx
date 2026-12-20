@@ -197,16 +197,34 @@ function StaffDashboard() {
   }
 
   async function handleRestore(publication) {
-    const confirmed = window.confirm(
-      `Restore "${publication.title}" as the current public notice?`,
+    const startReview = window.confirm(
+      `Open "${publication.title}" for a fresh restore review?`,
     )
-    if (!confirmed) {
+    if (!startReview) {
       return
     }
 
     setRestoreError('')
     setRestoringId(publication.id)
     try {
+      const preview = await requestApi(
+        `/api/staff/publications/${encodeURIComponent(publication.id)}/restore-review/preview`,
+        { headers: { Authorization: `Bearer ${accessToken}` } },
+      )
+      window.open(preview.pdf_url, '_blank', 'noopener,noreferrer')
+      const acknowledged = window.confirm(
+        `After reviewing the PDF, acknowledge "${publication.title}" for restoration?`,
+      )
+      if (!acknowledged) {
+        return
+      }
+      await requestApi(
+        `/api/staff/publications/${encodeURIComponent(publication.id)}/restore-review`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${accessToken}` },
+        },
+      )
       await requestApi(
         `/api/staff/publications/${encodeURIComponent(publication.id)}/restore`,
         {

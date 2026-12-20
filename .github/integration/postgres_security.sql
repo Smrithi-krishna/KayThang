@@ -141,6 +141,8 @@ $$;
 -- A superseded publication cannot be restored without a fresh restore review.
 SET LOCAL ROLE service_role;
 DO $$
+DECLARE
+    actual_message text;
 BEGIN
     BEGIN
         PERFORM public.restore_publication(
@@ -149,7 +151,11 @@ BEGIN
         );
         RAISE EXCEPTION 'restore succeeded without restore review';
     EXCEPTION
-        WHEN SQLSTATE '23514' THEN NULL;
+        WHEN SQLSTATE '23514' THEN
+            GET STACKED DIAGNOSTICS actual_message = MESSAGE_TEXT;
+            IF actual_message <> 'A fresh restore preview is required before restoration' THEN
+                RAISE EXCEPTION 'unexpected restore error: %', actual_message;
+            END IF;
     END;
 END
 $$;
@@ -173,23 +179,29 @@ $$;
 -- A wrong PDF hash cannot create a restore acknowledgement.
 SET LOCAL ROLE service_role;
 DO $$
+DECLARE
+    actual_message text;
 BEGIN
     BEGIN
-        PERFORM public.review_restore_publication(
+        PERFORM public.preview_restore_publication(
             'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', repeat('c', 64),
             '11111111-1111-4111-8111-111111111111'
         );
         RAISE EXCEPTION 'restore review accepted a mismatched hash';
     EXCEPTION
-        WHEN SQLSTATE '23514' THEN NULL;
+        WHEN SQLSTATE '23514' THEN
+            GET STACKED DIAGNOSTICS actual_message = MESSAGE_TEXT;
+            IF actual_message <> 'The restore preview hash does not match the publication' THEN
+                RAISE EXCEPTION 'unexpected restore preview error: %', actual_message;
+            END IF;
     END;
 END
 $$;
 RESET ROLE;
 
--- The correct hash is tied to the reviewing staff member and publication ID.
+-- The correct hash records a fresh preview tied to the reviewing staff member and publication ID.
 SET LOCAL ROLE service_role;
-SELECT * FROM public.review_restore_publication(
+SELECT * FROM public.preview_restore_publication(
     'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', repeat('b', 64),
     '11111111-1111-4111-8111-111111111111'
 );
@@ -197,15 +209,73 @@ RESET ROLE;
 
 SET LOCAL ROLE service_role;
 DO $$
+DECLARE
+    actual_message text;
+BEGIN
+    BEGIN
+        PERFORM public.preview_restore_publication(
+            'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+            repeat('b', 64),
+            '22222222-2222-4222-8222-222222222222'
+        );
+        RAISE EXCEPTION 'another staff member overwrote the restore review';
+    EXCEPTION
+        WHEN SQLSTATE '23514' THEN
+            GET STACKED DIAGNOSTICS actual_message = MESSAGE_TEXT;
+            IF actual_message <> 'The restore review belongs to another staff member' THEN
+                RAISE EXCEPTION 'unexpected restore review error: %', actual_message;
+            END IF;
+    END;
+END
+$$;
+RESET ROLE;
+
+SET LOCAL ROLE service_role;
+DO $$
+DECLARE
+    actual_message text;
+BEGIN
+    BEGIN
+        PERFORM public.acknowledge_restore_publication(
+            'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', repeat('b', 64),
+            '22222222-2222-4222-8222-222222222222'
+        );
+        RAISE EXCEPTION 'another staff member acknowledged the restore review';
+    EXCEPTION
+        WHEN SQLSTATE '23514' THEN
+            GET STACKED DIAGNOSTICS actual_message = MESSAGE_TEXT;
+            IF actual_message <> 'The restore review belongs to another staff member' THEN
+                RAISE EXCEPTION 'unexpected restore acknowledgement error: %', actual_message;
+            END IF;
+    END;
+END
+$$;
+RESET ROLE;
+
+SET LOCAL ROLE service_role;
+SELECT * FROM public.acknowledge_restore_publication(
+    'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', repeat('b', 64),
+    '11111111-1111-4111-8111-111111111111'
+);
+RESET ROLE;
+
+SET LOCAL ROLE service_role;
+DO $$
+DECLARE
+    actual_message text;
 BEGIN
     BEGIN
         PERFORM public.restore_publication(
             'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
             '22222222-2222-4222-8222-222222222222'
         );
-        RAISE EXCEPTION 'restore accepted another staff member''s review';
+        RAISE EXCEPTION 'restore accepted another staff member''s acknowledgement';
     EXCEPTION
-        WHEN SQLSTATE '23514' THEN NULL;
+        WHEN SQLSTATE '23514' THEN
+            GET STACKED DIAGNOSTICS actual_message = MESSAGE_TEXT;
+            IF actual_message <> 'The restore review belongs to another staff member' THEN
+                RAISE EXCEPTION 'unexpected restore error: %', actual_message;
+            END IF;
     END;
 END
 $$;
@@ -219,6 +289,8 @@ SET sha256 = repeat('c', 64)
 WHERE id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 SET LOCAL ROLE service_role;
 DO $$
+DECLARE
+    actual_message text;
 BEGIN
     BEGIN
         PERFORM public.restore_publication(
@@ -227,7 +299,11 @@ BEGIN
         );
         RAISE EXCEPTION 'restore accepted a stale PDF hash acknowledgement';
     EXCEPTION
-        WHEN SQLSTATE '23514' THEN NULL;
+        WHEN SQLSTATE '23514' THEN
+            GET STACKED DIAGNOSTICS actual_message = MESSAGE_TEXT;
+            IF actual_message <> 'The restore review is stale for this PDF' THEN
+                RAISE EXCEPTION 'unexpected stale restore error: %', actual_message;
+            END IF;
     END;
 END
 $$;
@@ -254,7 +330,11 @@ UPDATE public.publications
 SET sha256 = repeat('b', 64)
 WHERE id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 SET LOCAL ROLE service_role;
-SELECT * FROM public.review_restore_publication(
+SELECT * FROM public.preview_restore_publication(
+    'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', repeat('b', 64),
+    '11111111-1111-4111-8111-111111111111'
+);
+SELECT * FROM public.acknowledge_restore_publication(
     'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', repeat('b', 64),
     '11111111-1111-4111-8111-111111111111'
 );

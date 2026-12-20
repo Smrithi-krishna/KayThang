@@ -153,7 +153,7 @@ function PublicationHistory({
                       onClick={() => onRestore(item)}
                       type="button"
                     >
-                      {restoringId === item.id ? 'Restoring…' : 'Restore current'}
+                      {restoringId === item.id ? 'Reviewing…' : 'Review and restore'}
                     </button>
                   )}
                 </div>

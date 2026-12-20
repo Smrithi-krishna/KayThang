@@ -32,7 +32,7 @@ jobs:
         run: >-
           psql --host=localhost --username=postgres --dbname=kaithangu_integration
           --set=ON_ERROR_STOP=1 --file=.github/integration/postgres_bootstrap.sql
-      - name: Apply migrations 001-006 in order
+      - name: Apply migrations 001-007 in order
         env:
           PGPASSWORD: integration-only-password
         run: |
@@ -42,6 +42,7 @@ jobs:
           psql --host=localhost --username=postgres --dbname=kaithangu_integration --set=ON_ERROR_STOP=1 --file=backend/migrations/004_restore_review_security.sql
           psql --host=localhost --username=postgres --dbname=kaithangu_integration --set=ON_ERROR_STOP=1 --file=backend/migrations/005_restore_review_workflow.sql
           psql --host=localhost --username=postgres --dbname=kaithangu_integration --set=ON_ERROR_STOP=1 --file=backend/migrations/006_publication_write_permissions.sql
+          psql --host=localhost --username=postgres --dbname=kaithangu_integration --set=ON_ERROR_STOP=1 --file=backend/migrations/007_restore_review_and_pdf_security.sql
       - name: Run PostgreSQL security scenarios
         env:
           PGPASSWORD: integration-only-password

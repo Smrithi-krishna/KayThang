@@ -29,21 +29,25 @@ router = APIRouter()
 PDF_SIGNATURE = b"%PDF-"
 PDF_EOF = b"%%EOF"
 DATABASE_TABLE = "publications"
-FORBIDDEN_PDF_NAMES = {
+FORBIDDEN_PDF_KEYS = {
+    "/XFA",
+    "/AF",
+    "/EmbeddedFile",
+    "/EmbeddedFiles",
+    "/RichMedia",
+    "/FileAttachment",
     "/JavaScript",
     "/JS",
     "/OpenAction",
-    "/Launch",
-    "/EmbeddedFile",
-    "/EmbeddedFiles",
-    "/FileAttachment",
 }
+SAFE_PDF_ACTIONS = {"/URI", "/GoTo"}
+ACTION_CONTAINER_KEYS = {"/A", "/Next"}
 
 
 def _pdf_contains_active_content(reader: PdfReader) -> bool:
     visited: set[tuple[int, int]] = set()
 
-    def visit(value) -> bool:
+    def visit(value, action_context: bool = False) -> bool:
         if isinstance(value, IndirectObject):
             reference = (value.idnum, value.generation)
             if reference in visited:
@@ -53,12 +57,18 @@ def _pdf_contains_active_content(reader: PdfReader) -> bool:
 
         if isinstance(value, DictionaryObject):
             for key, child in value.items():
-                if str(key) in FORBIDDEN_PDF_NAMES or visit(child):
+                key_name = str(key)
+                if key_name in FORBIDDEN_PDF_KEYS or key_name == "/AA":
+                    return True
+                if key_name == "/S" and action_context:
+                    if str(child) not in SAFE_PDF_ACTIONS:
+                        return True
+                if visit(child, action_context or key_name in ACTION_CONTAINER_KEYS):
                     return True
             return False
         if isinstance(value, ArrayObject):
-            return any(visit(child) for child in value)
-        return str(value) in FORBIDDEN_PDF_NAMES
+            return any(visit(child, action_context) for child in value)
+        return False
 
     return visit(reader.trailer)
 
@@ -135,8 +145,8 @@ def _validate_pdf(
             raise HTTPException(
                 status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
                 detail=(
-                    "PDFs containing JavaScript, automatic actions, launch actions, "
-                    "or embedded files cannot be published."
+                    "The PDF contains an unsupported active-content or embedded-file "
+                    "structure."
                 ),
             )
     except (PyPdfError, ValueError) as error:
@@ -453,6 +463,141 @@ def publish_publication(
     return _publication_record(records[0])
 
 
+@router.get("/api/staff/publications/{publication_id}/restore-review/preview")
+def preview_restore_publication(
+    publication_id: UUID,
+    staff: StaffIdentity = Depends(require_staff_user),
+    client: Client | None = Depends(get_supabase_client),
+):
+    supabase = _require_client(client)
+    try:
+        response = (
+            supabase.table(DATABASE_TABLE)
+            .select("id,status,storage_path,sha256")
+            .eq("id", str(publication_id))
+            .limit(1)
+            .execute()
+        )
+    except (APIError, httpx.HTTPError) as error:
+        raise _api_failure("Could not load the publication for restore review.", error) from error
+
+    records = _rows(response)
+    if not records:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="The previous publication was not found.",
+        )
+    previous = records[0]
+    if previous["status"] != "superseded":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only a superseded publication can receive a restore preview.",
+        )
+
+    _download_and_verify_pdf(supabase, previous["storage_path"], previous.get("sha256"))
+    pdf_url = _signed_url(supabase, previous["storage_path"])
+    try:
+        supabase.rpc(
+            "preview_restore_publication",
+            {
+                "p_publication_id": str(publication_id),
+                "p_publication_sha256": previous["sha256"],
+                "p_staff_id": staff.id,
+            },
+        ).execute()
+    except APIError as error:
+        if error.code == "P0002":
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="The previous publication was not found.",
+            ) from error
+        if error.code == "42501":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This account is not authorised to review restorations.",
+            ) from error
+        if error.code == "23514":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="The restore review belongs to another staff member or the publication is invalid.",
+            ) from error
+        raise _api_failure("Could not record the restore preview.", error) from error
+    except httpx.HTTPError as error:
+        raise _api_failure("Could not record the restore preview.", error) from error
+
+    return {"pdf_url": pdf_url}
+
+
+@router.post("/api/staff/publications/{publication_id}/restore-review")
+def acknowledge_restore_publication(
+    publication_id: UUID,
+    staff: StaffIdentity = Depends(require_staff_user),
+    client: Client | None = Depends(get_supabase_client),
+):
+    supabase = _require_client(client)
+    try:
+        response = (
+            supabase.table(DATABASE_TABLE)
+            .select("id,status,storage_path,sha256")
+            .eq("id", str(publication_id))
+            .limit(1)
+            .execute()
+        )
+    except (APIError, httpx.HTTPError) as error:
+        raise _api_failure("Could not load the publication for restore acknowledgement.", error) from error
+
+    records = _rows(response)
+    if not records:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="The previous publication was not found.",
+        )
+    previous = records[0]
+    if previous["status"] != "superseded":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only a superseded publication can receive a restore acknowledgement.",
+        )
+
+    _download_and_verify_pdf(supabase, previous["storage_path"], previous.get("sha256"))
+    try:
+        acknowledged = supabase.rpc(
+            "acknowledge_restore_publication",
+            {
+                "p_publication_id": str(publication_id),
+                "p_publication_sha256": previous["sha256"],
+                "p_staff_id": staff.id,
+            },
+        ).execute()
+    except APIError as error:
+        if error.code == "P0002":
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="The previous publication was not found.",
+            ) from error
+        if error.code == "42501":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This account is not authorised to review restorations.",
+            ) from error
+        if error.code == "23514":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A fresh restore preview and acknowledgement by the same staff member are required.",
+            ) from error
+        raise _api_failure("Could not record the restore acknowledgement.", error) from error
+    except httpx.HTTPError as error:
+        raise _api_failure("Could not record the restore acknowledgement.", error) from error
+
+    restore_reviews = _rows(acknowledged)
+    if not restore_reviews:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="The publication service returned no restore acknowledgement.",
+        )
+    return restore_reviews[0]
+
+
 @router.post("/api/staff/publications/{publication_id}/restore")
 def restore_publication(
     publication_id: UUID,
@@ -463,10 +608,7 @@ def restore_publication(
     try:
         response = (
             supabase.table(DATABASE_TABLE)
-            .select(
-                "id,status,storage_path,sha256,"
-                "previewed_by,previewed_at,reviewed_by,reviewed_at"
-            )
+            .select("id,status,storage_path,sha256")
             .eq("id", str(publication_id))
             .limit(1)
             .execute()
@@ -487,27 +629,6 @@ def restore_publication(
             status_code=status.HTTP_409_CONFLICT,
             detail="Only a previous publication can be restored.",
         )
-    if not previous.get("previewed_at"):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Restore requires a successful preview acknowledgement.",
-        )
-    if previous.get("previewed_by") != staff.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="The preview acknowledgement belongs to another staff member.",
-        )
-    if not previous.get("reviewed_at"):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Restore requires a review acknowledgement.",
-        )
-    if previous.get("reviewed_by") != staff.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="The review acknowledgement belongs to another staff member.",
-        )
-
     _download_and_verify_pdf(
         supabase,
         previous["storage_path"],
@@ -537,7 +658,7 @@ def restore_publication(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=(
                     "This publication cannot be restored until the same authorised "
-                    "staff member has previewed and reviewed it."
+                    "staff member has freshly previewed and acknowledged it."
                 ),
             ) from error
         raise _api_failure("Could not restore the previous notice.", error) from error
