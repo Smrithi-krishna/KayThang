@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 from io import BytesIO
 import logging
 import os
@@ -178,6 +179,38 @@ def _signed_url(
             detail="The publication service could not create a PDF viewing link.",
         )
     return url
+
+
+def _download_and_verify_pdf(
+    client: Client,
+    storage_path: str,
+    expected_sha256: str | None,
+) -> None:
+    """Read the private object and verify its stored integrity digest."""
+    _ensure_private_bucket(client)
+    if not expected_sha256:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The previous publication has no integrity hash.",
+        )
+
+    try:
+        contents = client.storage.from_(get_storage_bucket()).download(storage_path)
+    except (StorageException, httpx.HTTPError) as error:
+        raise _api_failure("Could not download the previous private PDF for verification.", error) from error
+
+    if not isinstance(contents, (bytes, bytearray, memoryview)) or not contents:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="The previous publication PDF is missing or unreadable.",
+        )
+
+    actual_sha256 = hashlib.sha256(bytes(contents)).hexdigest()
+    if not hmac.compare_digest(actual_sha256, expected_sha256):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The previous publication PDF failed integrity verification.",
+        )
 
 
 @router.post("/api/staff/publications", status_code=status.HTTP_201_CREATED)
@@ -371,7 +404,7 @@ def restore_publication(
     try:
         response = (
             supabase.table(DATABASE_TABLE)
-            .select("id,status,storage_path")
+            .select("id,status,storage_path,sha256")
             .eq("id", str(publication_id))
             .limit(1)
             .execute()
@@ -393,7 +426,11 @@ def restore_publication(
             detail="Only a previous publication can be restored.",
         )
 
-    _signed_url(supabase, previous["storage_path"])
+    _download_and_verify_pdf(
+        supabase,
+        previous["storage_path"],
+        previous.get("sha256"),
+    )
     try:
         restored = supabase.rpc(
             "restore_publication",
@@ -499,7 +536,30 @@ def preview_staged_publication(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="The publication was not found.",
         )
-    return {"pdf_url": _signed_url(supabase, records[0]["storage_path"])}
+    pdf_url = _signed_url(supabase, records[0]["storage_path"])
+    try:
+        supabase.rpc(
+            "record_publication_preview",
+            {
+                "p_publication_id": str(publication_id),
+                "p_staff_id": staff.id,
+            },
+        ).execute()
+    except APIError as error:
+        if error.code == "P0002":
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="The publication was not found.",
+            ) from error
+        if error.code == "42501":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This account is not authorised to preview notices.",
+            ) from error
+        raise _api_failure("Could not record the successful PDF preview.", error) from error
+    except httpx.HTTPError as error:
+        raise _api_failure("Could not record the successful PDF preview.", error) from error
+    return {"pdf_url": pdf_url}
 
 
 @router.get("/api/publications/latest")

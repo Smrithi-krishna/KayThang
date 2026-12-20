@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -422,7 +423,11 @@ def test_staff_can_stage_review_publish_and_read_a_notice(api, monkeypatch):
     ).data = [published]
 
     def rpc_response(function_name, arguments):
-        record = reviewed if function_name == "review_publication" else published
+        record = {
+            "record_publication_preview": pending,
+            "review_publication": reviewed,
+            "publish_publication": published,
+        }[function_name]
         return SimpleNamespace(
             execute=lambda: SimpleNamespace(data=[record]),
         )
@@ -452,7 +457,7 @@ def test_staff_can_stage_review_publish_and_read_a_notice(api, monkeypatch):
     assert publish_response.json()["status"] == "published"
     assert public_response.json()["publication"]["id"] == PUBLICATION_ID
     assert qr_response.json()["public_url"] == "https://notices.example.test/kaithangu"
-    assert supabase.rpc.call_count == 2
+    assert supabase.rpc.call_count == 3
     supabase.storage.from_.return_value.remove.assert_not_called()
 
 
@@ -714,6 +719,7 @@ def test_previous_publication_is_listed_and_can_be_previewed(api):
         **_published_record(),
         "status": "superseded",
         "storage_path": "previous-version.pdf",
+        "sha256": hashlib.sha256(VALID_PDF).hexdigest(),
     }
     current = {
         **_published_record(),
@@ -766,9 +772,11 @@ def test_previous_publication_can_be_restored_after_storage_check(api):
             "id": PUBLICATION_ID,
             "status": "superseded",
             "storage_path": "previous-version.pdf",
+            "sha256": hashlib.sha256(VALID_PDF).hexdigest(),
         }
     ]
     supabase.rpc.return_value.execute.return_value.data = [restored]
+    supabase.storage.from_.return_value.download.return_value = VALID_PDF
 
     response = client.post(
         f"/api/staff/publications/{PUBLICATION_ID}/restore",
@@ -778,9 +786,8 @@ def test_previous_publication_can_be_restored_after_storage_check(api):
     assert response.status_code == 200
     assert response.json()["id"] == PUBLICATION_ID
     assert response.json()["status"] == "published"
-    supabase.storage.from_.return_value.create_signed_url.assert_called_once()
     assert (
-        supabase.storage.from_.return_value.create_signed_url.call_args.args[0]
+        supabase.storage.from_.return_value.download.call_args.args[0]
         == "previous-version.pdf"
     )
     supabase.rpc.assert_called_once_with(
@@ -799,9 +806,10 @@ def test_restore_does_not_publish_when_previous_pdf_is_unavailable(api):
             "id": PUBLICATION_ID,
             "status": "superseded",
             "storage_path": "missing-previous-version.pdf",
+            "sha256": hashlib.sha256(VALID_PDF).hexdigest(),
         }
     ]
-    supabase.storage.from_.return_value.create_signed_url.side_effect = StorageException(
+    supabase.storage.from_.return_value.download.side_effect = StorageException(
         "Stored PDF is unavailable."
     )
 
@@ -812,6 +820,104 @@ def test_restore_does_not_publish_when_previous_pdf_is_unavailable(api):
 
     assert response.status_code == 502
     supabase.rpc.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "downloaded, expected_status",
+    [
+        (b"not the stored PDF", 409),
+        (b"", 502),
+        (None, 502),
+    ],
+)
+def test_restore_rejects_missing_or_hash_mismatched_pdf_without_publishing(
+    api, downloaded, expected_status
+):
+    client, supabase = api
+    expected_hash = hashlib.sha256(VALID_PDF).hexdigest()
+    (
+        supabase.table.return_value.select.return_value.eq.return_value.limit
+        .return_value.execute.return_value
+    ).data = [
+        {
+            "id": PUBLICATION_ID,
+            "status": "superseded",
+            "storage_path": "previous-version.pdf",
+            "sha256": expected_hash,
+        }
+    ]
+    supabase.storage.from_.return_value.download.return_value = downloaded
+
+    response = client.post(
+        f"/api/staff/publications/{PUBLICATION_ID}/restore",
+        headers={"Authorization": "Bearer valid-staff-token"},
+    )
+
+    assert response.status_code == expected_status
+    supabase.rpc.assert_not_called()
+
+
+def test_restore_rejects_storage_error_without_publishing(api):
+    client, supabase = api
+    (
+        supabase.table.return_value.select.return_value.eq.return_value.limit
+        .return_value.execute.return_value
+    ).data = [
+        {
+            "id": PUBLICATION_ID,
+            "status": "superseded",
+            "storage_path": "previous-version.pdf",
+            "sha256": hashlib.sha256(VALID_PDF).hexdigest(),
+        }
+    ]
+    supabase.storage.from_.return_value.download.side_effect = StorageException(
+        "Storage is unavailable."
+    )
+
+    response = client.post(
+        f"/api/staff/publications/{PUBLICATION_ID}/restore",
+        headers={"Authorization": "Bearer valid-staff-token"},
+    )
+
+    assert response.status_code == 502
+    supabase.rpc.assert_not_called()
+
+
+def test_publish_without_preview_is_rejected_by_backend(api):
+    client, supabase = api
+    supabase.rpc.return_value.execute.side_effect = APIError(
+        {"message": "Publication review is required", "code": "23514"}
+    )
+
+    response = client.post(
+        f"/api/staff/publications/{PUBLICATION_ID}/publish",
+        headers={"Authorization": "Bearer valid-staff-token"},
+    )
+
+    assert response.status_code == 409
+    supabase.rpc.assert_called_once_with(
+        "publish_publication",
+        {"p_publication_id": PUBLICATION_ID, "p_staff_id": STAFF_ID},
+    )
+
+
+def test_review_acknowledgement_is_bound_to_publication_and_staff(api):
+    client, supabase = api
+    other_publication_id = "6f3a2eb8-cf7e-45bd-a2ea-937565c59f8b"
+    supabase.rpc.return_value.execute.side_effect = APIError(
+        {"message": "Publication was reviewed by another staff member", "code": "23514"}
+    )
+
+    response = client.post(
+        f"/api/staff/publications/{other_publication_id}/publish",
+        headers={"Authorization": "Bearer valid-staff-token"},
+    )
+
+    assert response.status_code == 409
+    supabase.rpc.assert_called_once_with(
+        "publish_publication",
+        {"p_publication_id": other_publication_id, "p_staff_id": STAFF_ID},
+    )
 
 
 def test_latest_publication_is_refreshed_for_each_request_and_not_cached(api):
