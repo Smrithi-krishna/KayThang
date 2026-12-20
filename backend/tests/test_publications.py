@@ -108,6 +108,27 @@ def _insert_response(row):
     )
 
 
+def _stage_rpc_response(function_name, arguments):
+    assert function_name == "stage_publication"
+    row = {
+        "id": arguments["p_publication_id"],
+        "title": arguments["p_title"],
+        "office_name": arguments["p_office_name"],
+        "original_filename": arguments["p_original_filename"],
+        "storage_path": arguments["p_storage_path"],
+        "file_size": arguments["p_file_size"],
+        "sha256": arguments["p_sha256"],
+        "status": "pending_review",
+        "uploaded_by": arguments["p_staff_id"],
+        "uploaded_at": "2026-12-20T10:00:00+00:00",
+        "reviewed_by": None,
+        "reviewed_at": None,
+        "published_by": None,
+        "published_at": None,
+    }
+    return SimpleNamespace(execute=lambda: SimpleNamespace(data=[row]))
+
+
 def _published_record():
     return {
         "id": PUBLICATION_ID,
@@ -280,7 +301,7 @@ def test_rejects_invalid_pdf_files(api, content, filename, content_type, expecte
 
     assert response.status_code == expected_status
     supabase.storage.from_.return_value.upload.assert_not_called()
-    supabase.table.return_value.insert.assert_not_called()
+    supabase.rpc.assert_not_called()
 
 
 @pytest.mark.parametrize("feature", ["javascript", "launch", "embedded_file"])
@@ -292,7 +313,7 @@ def test_rejects_pdf_active_content_and_embedded_files(api, feature):
     assert response.status_code == 415
     assert "cannot be published" in response.json()["detail"]
     supabase.storage.from_.return_value.upload.assert_not_called()
-    supabase.table.return_value.insert.assert_not_called()
+    supabase.rpc.assert_not_called()
 
 
 def test_rejects_files_over_the_server_size_limit(api, monkeypatch):
@@ -308,7 +329,7 @@ def test_rejects_files_over_the_server_size_limit(api, monkeypatch):
 def test_accepts_a_pdf_at_the_configured_size_limit(api, monkeypatch):
     client, supabase = api
     monkeypatch.setenv("MAX_PDF_SIZE_BYTES", str(len(VALID_PDF)))
-    supabase.table.return_value.insert.side_effect = _insert_response
+    supabase.rpc.side_effect = _stage_rpc_response
 
     response = _upload(client)
 
@@ -323,12 +344,12 @@ def test_rejects_an_interrupted_truncated_pdf_before_storage(api):
 
     assert response.status_code == 415
     supabase.storage.from_.return_value.upload.assert_not_called()
-    supabase.table.return_value.insert.assert_not_called()
+    supabase.rpc.assert_not_called()
 
 
 def test_rejects_pdf_with_signature_and_eof_but_no_valid_structure(api):
     client, supabase = api
-    supabase.table.return_value.insert.return_value.execute.return_value.data = [
+    supabase.rpc.return_value.execute.return_value.data = [
         {
             "id": PUBLICATION_ID,
             "title": "Sample notice",
@@ -435,7 +456,7 @@ def test_valid_pdf_is_staged_with_staff_audit_metadata(api):
         "published_by": None,
         "published_at": None,
     }
-    supabase.table.return_value.insert.return_value.execute.return_value.data = [staged]
+    supabase.rpc.return_value.execute.return_value.data = [staged]
 
     response = _upload(client)
 
@@ -443,6 +464,8 @@ def test_valid_pdf_is_staged_with_staff_audit_metadata(api):
     assert response.json()["status"] == "pending_review"
     assert response.json()["uploaded_by"] == STAFF_ID
     supabase.storage.from_.return_value.upload.assert_called_once()
+    supabase.rpc.assert_called_once()
+    assert supabase.rpc.call_args.args[0] == "stage_publication"
 
 
 def test_staff_can_stage_review_publish_and_read_a_notice(api, monkeypatch):
@@ -475,7 +498,6 @@ def test_staff_can_stage_review_publish_and_read_a_notice(api, monkeypatch):
         "published_by": STAFF_ID,
         "published_at": "2026-12-20T10:05:00+00:00",
     }
-    supabase.table.return_value.insert.return_value.execute.return_value.data = [pending]
     (
         supabase.table.return_value.select.return_value.eq.return_value.limit
         .return_value.execute.return_value
@@ -493,6 +515,7 @@ def test_staff_can_stage_review_publish_and_read_a_notice(api, monkeypatch):
 
     def rpc_response(function_name, arguments):
         record = {
+            "stage_publication": pending,
             "record_publication_preview": pending,
             "review_publication": reviewed,
             "publish_publication": published,
@@ -526,7 +549,7 @@ def test_staff_can_stage_review_publish_and_read_a_notice(api, monkeypatch):
     assert publish_response.json()["status"] == "published"
     assert public_response.json()["publication"]["id"] == PUBLICATION_ID
     assert qr_response.json()["public_url"] == "https://notices.example.test/kaithangu"
-    assert supabase.rpc.call_count == 3
+    assert supabase.rpc.call_count == 4
     supabase.storage.from_.return_value.remove.assert_not_called()
 
 
@@ -547,7 +570,7 @@ def test_storage_failure_does_not_replace_current_publication(api):
     assert upload_response.status_code == 502
     assert current_response.status_code == 200
     assert current_response.json()["publication"]["id"] == PUBLICATION_ID
-    supabase.table.return_value.insert.assert_not_called()
+    supabase.rpc.assert_not_called()
 
 
 def test_interrupted_storage_upload_attempts_cleanup_and_keeps_current_publication(api):
@@ -567,12 +590,12 @@ def test_interrupted_storage_upload_attempts_cleanup_and_keeps_current_publicati
     assert upload_response.status_code == 502
     assert current_response.json()["publication"]["id"] == PUBLICATION_ID
     supabase.storage.from_.return_value.remove.assert_called_once()
-    supabase.table.return_value.insert.assert_not_called()
+    supabase.rpc.assert_not_called()
 
 
 def test_database_write_timeout_keeps_uncertain_storage_object_private(api):
     client, supabase = api
-    supabase.table.return_value.insert.return_value.execute.side_effect = httpx.ReadTimeout(
+    supabase.rpc.return_value.execute.side_effect = httpx.ReadTimeout(
         "Database response lost after write."
     )
     current = _published_record()
@@ -592,7 +615,7 @@ def test_database_write_timeout_keeps_uncertain_storage_object_private(api):
 
 def test_database_insert_failure_cleans_new_upload_and_preserves_current(api):
     client, supabase = api
-    supabase.table.return_value.insert.return_value.execute.side_effect = APIError(
+    supabase.rpc.return_value.execute.side_effect = APIError(
         {"message": "database internal detail", "code": "XX000"}
     )
     current = _published_record()
@@ -1118,7 +1141,7 @@ def test_multiple_visitors_can_fetch_the_latest_publication_concurrently(api):
 
 def test_two_staff_uploads_can_stage_distinct_documents_concurrently(api):
     client, supabase = api
-    supabase.table.return_value.insert.side_effect = _insert_response
+    supabase.rpc.side_effect = _stage_rpc_response
 
     with ThreadPoolExecutor(max_workers=2) as staff:
         responses = list(
@@ -1132,7 +1155,7 @@ def test_two_staff_uploads_can_stage_distinct_documents_concurrently(api):
     storage_calls = supabase.storage.from_.return_value.upload.call_args_list
     assert len(storage_calls) == 2
     assert storage_calls[0].args[0] != storage_calls[1].args[0]
-    assert supabase.table.return_value.insert.call_count == 2
+    assert supabase.rpc.call_count == 2
 
 
 def test_qr_destination_is_independent_of_publication_changes(api, monkeypatch):

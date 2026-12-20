@@ -71,36 +71,72 @@ BEGIN
 END
 $$;
 
--- service_role is intentionally privileged because the application stages uploads
--- with it. This notice records the direct-table-write bypass limitation explicitly.
+-- service_role must not bypass the workflow with direct table writes.
+SET LOCAL ROLE service_role;
 DO $$
 BEGIN
-    IF has_table_privilege('service_role', 'public.publications', 'UPDATE') THEN
-        RAISE NOTICE 'KNOWN LIMITATION: service_role can directly update publications; application paths must use controlled RPCs.';
-    ELSE
-        RAISE EXCEPTION 'Expected service_role staging privilege is missing';
-    END IF;
+    BEGIN
+        INSERT INTO public.publications (
+            id, title, office_name, original_filename, storage_path,
+            file_size, sha256, uploaded_by
+        ) VALUES (
+            'cccccccc-cccc-4ccc-8ccc-cccccccccccc', 'Direct insert', 'Test office',
+            'direct.pdf', 'direct.pdf', 10, repeat('d', 64),
+            '11111111-1111-4111-8111-111111111111'
+        );
+        RAISE EXCEPTION 'service_role can directly INSERT publications';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+    BEGIN
+        UPDATE public.publications SET status = 'superseded'
+        WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+        RAISE EXCEPTION 'service_role can directly UPDATE publications';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+    BEGIN
+        DELETE FROM public.publications
+        WHERE id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+        RAISE EXCEPTION 'service_role can directly DELETE publications';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+    BEGIN
+        TRUNCATE TABLE public.publications;
+        RAISE EXCEPTION 'service_role can directly TRUNCATE publications';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
 END
 $$;
+RESET ROLE;
 
--- Regression probe: service_role can bypass the restore RPC by writing the table
--- directly. Keep the probe transactional so it cannot affect later scenarios.
+-- Legitimate staging, preview, review, and publication still work through functions.
 SET LOCAL ROLE service_role;
-SAVEPOINT direct_table_write_probe;
-UPDATE public.publications
-SET status = 'superseded'
-WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+SELECT * FROM public.stage_publication(
+    'cccccccc-cccc-4ccc-8ccc-cccccccccccc', 'Staged notice', 'Test office',
+    'staged.pdf', 'staged.pdf', 10, repeat('d', 64),
+    '11111111-1111-4111-8111-111111111111'
+);
+SELECT * FROM public.record_publication_preview(
+    'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+    '11111111-1111-4111-8111-111111111111'
+);
+SELECT * FROM public.review_publication(
+    'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+    '11111111-1111-4111-8111-111111111111'
+);
+SELECT * FROM public.publish_publication(
+    'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+    '11111111-1111-4111-8111-111111111111'
+);
+RESET ROLE;
+
 DO $$
 BEGIN
     IF (SELECT status FROM public.publications
-        WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa') <> 'superseded' THEN
-        RAISE EXCEPTION 'direct service_role table-write probe did not execute';
+        WHERE id = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc') <> 'published' THEN
+        RAISE EXCEPTION 'legitimate staged publication did not become published';
     END IF;
-    RAISE NOTICE 'KNOWN LIMITATION CONFIRMED: service_role direct-table write bypasses restore review.';
 END
 $$;
-ROLLBACK TO SAVEPOINT direct_table_write_probe;
-RESET ROLE;
 
 -- A superseded publication cannot be restored without a fresh restore review.
 SET LOCAL ROLE service_role;
@@ -125,7 +161,7 @@ DECLARE
     previous_status text;
 BEGIN
     SELECT status INTO current_status FROM public.publications
-    WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    WHERE id = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
     SELECT status INTO previous_status FROM public.publications
     WHERE id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
     IF current_status <> 'published' OR previous_status <> 'superseded' THEN
@@ -201,7 +237,7 @@ DECLARE
     previous_status text;
 BEGIN
     SELECT status INTO current_status FROM public.publications
-    WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    WHERE id = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
     SELECT status INTO previous_status FROM public.publications
     WHERE id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
     IF current_status <> 'published' OR previous_status <> 'superseded' THEN
@@ -230,7 +266,7 @@ BEGIN
     IF (SELECT status FROM public.publications
         WHERE id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb') <> 'published'
        OR (SELECT status FROM public.publications
-           WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa') <> 'superseded' THEN
+           WHERE id = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc') <> 'superseded' THEN
         RAISE EXCEPTION 'freshly reviewed publication was not restored safely';
     END IF;
 END

@@ -336,26 +336,36 @@ async def stage_publication(
     except StorageException as error:
         raise _api_failure("Could not upload the PDF to private storage.", error) from error
 
-    row = {
-        "id": publication_id,
-        "title": normalized_title,
-        "office_name": get_publication_office_name(),
-        "original_filename": safe_filename,
-        "storage_path": storage_path,
-        "file_size": len(contents),
-        "sha256": digest,
-        "status": "pending_review",
-        "uploaded_by": staff.id,
-    }
-
     try:
-        inserted = supabase.table(DATABASE_TABLE).insert(row).execute()
+        inserted = supabase.rpc(
+            "stage_publication",
+            {
+                "p_publication_id": publication_id,
+                "p_title": normalized_title,
+                "p_office_name": get_publication_office_name(),
+                "p_original_filename": safe_filename,
+                "p_storage_path": storage_path,
+                "p_file_size": len(contents),
+                "p_sha256": digest,
+                "p_staff_id": staff.id,
+            },
+        ).execute()
     except APIError as error:
         _cleanup_uploaded_file(supabase, storage_path)
+        if error.code == "42501":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This account is not authorised to stage publications.",
+            ) from error
         if error.code == "23505":
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="This exact PDF is already awaiting review or has already been published.",
+            ) from error
+        if error.code == "22023":
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="The publication metadata is invalid.",
             ) from error
         raise _api_failure("Could not save the publication metadata.", error) from error
     except httpx.HTTPError as error:
@@ -365,7 +375,12 @@ async def stage_publication(
         ) from error
 
     records = _rows(inserted)
-    return _publication_record(records[0] if records else row)
+    if not records:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="The publication service returned no staged record.",
+        )
+    return _publication_record(records[0])
 
 
 @router.get("/api/staff/publications")
