@@ -1,0 +1,239 @@
+\set ON_ERROR_STOP 1
+
+BEGIN;
+
+INSERT INTO auth.users (id, raw_app_meta_data)
+VALUES
+    ('11111111-1111-4111-8111-111111111111', '{"staff": true}'),
+    ('22222222-2222-4222-8222-222222222222', '{"staff": true}'),
+    ('33333333-3333-4333-8333-333333333333', '{"staff": false}')
+ON CONFLICT (id) DO UPDATE
+SET raw_app_meta_data = EXCLUDED.raw_app_meta_data;
+
+INSERT INTO public.publications (
+    id, title, office_name, original_filename, storage_path, file_size,
+    sha256, status, uploaded_by, uploaded_at, reviewed_by, reviewed_at,
+    published_by, published_at
+)
+VALUES
+    (
+        'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'Current notice', 'Test office',
+        'current.pdf', 'current.pdf', 10, repeat('a', 64), 'published',
+        '11111111-1111-4111-8111-111111111111', now(),
+        '11111111-1111-4111-8111-111111111111', now(),
+        '11111111-1111-4111-8111-111111111111', now()
+    ),
+    (
+        'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', 'Previous notice', 'Test office',
+        'previous.pdf', 'previous.pdf', 10, repeat('b', 64), 'superseded',
+        '11111111-1111-4111-8111-111111111111', now(),
+        '11111111-1111-4111-8111-111111111111', now(),
+        '11111111-1111-4111-8111-111111111111', now()
+    )
+ON CONFLICT (id) DO NOTHING;
+
+-- Direct writes through the API-facing roles are denied.
+SET LOCAL ROLE authenticated;
+DO $$
+BEGIN
+    BEGIN
+        UPDATE public.publications
+        SET status = 'published'
+        WHERE id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+        RAISE EXCEPTION 'authenticated can directly write publications';
+    EXCEPTION
+        WHEN insufficient_privilege THEN NULL;
+    END;
+END
+$$;
+RESET ROLE;
+
+DO $$
+BEGIN
+    IF has_table_privilege('anon', 'public.publications', 'INSERT,UPDATE,DELETE') THEN
+        RAISE EXCEPTION 'anon has direct publication write privileges';
+    END IF;
+    IF has_table_privilege('authenticated', 'public.publications', 'INSERT,UPDATE,DELETE') THEN
+        RAISE EXCEPTION 'authenticated has direct publication write privileges';
+    END IF;
+    IF has_table_privilege('anon', 'public.publication_restore_reviews', 'SELECT') THEN
+        RAISE EXCEPTION 'anon can read restore reviews';
+    END IF;
+    IF has_table_privilege('authenticated', 'public.publication_restore_reviews', 'SELECT') THEN
+        RAISE EXCEPTION 'authenticated can read restore reviews';
+    END IF;
+    IF has_function_privilege('anon', 'public.restore_publication(uuid,uuid)', 'EXECUTE') THEN
+        RAISE EXCEPTION 'anon can execute restore_publication';
+    END IF;
+    IF has_function_privilege('authenticated', 'public.restore_publication(uuid,uuid)', 'EXECUTE') THEN
+        RAISE EXCEPTION 'authenticated can execute restore_publication';
+    END IF;
+END
+$$;
+
+-- service_role is intentionally privileged because the application stages uploads
+-- with it. This notice records the direct-table-write bypass limitation explicitly.
+DO $$
+BEGIN
+    IF has_table_privilege('service_role', 'public.publications', 'UPDATE') THEN
+        RAISE NOTICE 'KNOWN LIMITATION: service_role can directly update publications; application paths must use controlled RPCs.';
+    ELSE
+        RAISE EXCEPTION 'Expected service_role staging privilege is missing';
+    END IF;
+END
+$$;
+
+-- Regression probe: service_role can bypass the restore RPC by writing the table
+-- directly. Keep the probe transactional so it cannot affect later scenarios.
+SET LOCAL ROLE service_role;
+SAVEPOINT direct_table_write_probe;
+UPDATE public.publications
+SET status = 'superseded'
+WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+DO $$
+BEGIN
+    IF (SELECT status FROM public.publications
+        WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa') <> 'superseded' THEN
+        RAISE EXCEPTION 'direct service_role table-write probe did not execute';
+    END IF;
+    RAISE NOTICE 'KNOWN LIMITATION CONFIRMED: service_role direct-table write bypasses restore review.';
+END
+$$;
+ROLLBACK TO SAVEPOINT direct_table_write_probe;
+RESET ROLE;
+
+-- A superseded publication cannot be restored without a fresh restore review.
+SET LOCAL ROLE service_role;
+DO $$
+BEGIN
+    BEGIN
+        PERFORM public.restore_publication(
+            'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+            '11111111-1111-4111-8111-111111111111'
+        );
+        RAISE EXCEPTION 'restore succeeded without restore review';
+    EXCEPTION
+        WHEN SQLSTATE '23514' THEN NULL;
+    END;
+END
+$$;
+RESET ROLE;
+
+DO $$
+DECLARE
+    current_status text;
+    previous_status text;
+BEGIN
+    SELECT status INTO current_status FROM public.publications
+    WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    SELECT status INTO previous_status FROM public.publications
+    WHERE id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    IF current_status <> 'published' OR previous_status <> 'superseded' THEN
+        RAISE EXCEPTION 'failed restore changed the current publication';
+    END IF;
+END
+$$;
+
+-- A wrong PDF hash cannot create a restore acknowledgement.
+SET LOCAL ROLE service_role;
+DO $$
+BEGIN
+    BEGIN
+        PERFORM public.review_restore_publication(
+            'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', repeat('c', 64),
+            '11111111-1111-4111-8111-111111111111'
+        );
+        RAISE EXCEPTION 'restore review accepted a mismatched hash';
+    EXCEPTION
+        WHEN SQLSTATE '23514' THEN NULL;
+    END;
+END
+$$;
+RESET ROLE;
+
+-- The correct hash is tied to the reviewing staff member and publication ID.
+SET LOCAL ROLE service_role;
+SELECT * FROM public.review_restore_publication(
+    'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', repeat('b', 64),
+    '11111111-1111-4111-8111-111111111111'
+);
+RESET ROLE;
+
+SET LOCAL ROLE service_role;
+DO $$
+BEGIN
+    BEGIN
+        PERFORM public.restore_publication(
+            'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+            '22222222-2222-4222-8222-222222222222'
+        );
+        RAISE EXCEPTION 'restore accepted another staff member''s review';
+    EXCEPTION
+        WHEN SQLSTATE '23514' THEN NULL;
+    END;
+END
+$$;
+RESET ROLE;
+
+-- Mutating the publication hash makes the stored restore review stale.
+SET LOCAL ROLE service_role;
+UPDATE public.publications
+SET sha256 = repeat('c', 64)
+WHERE id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+DO $$
+BEGIN
+    BEGIN
+        PERFORM public.restore_publication(
+            'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+            '11111111-1111-4111-8111-111111111111'
+        );
+        RAISE EXCEPTION 'restore accepted a stale PDF hash acknowledgement';
+    EXCEPTION
+        WHEN SQLSTATE '23514' THEN NULL;
+    END;
+END
+$$;
+RESET ROLE;
+
+DO $$
+DECLARE
+    current_status text;
+    previous_status text;
+BEGIN
+    SELECT status INTO current_status FROM public.publications
+    WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    SELECT status INTO previous_status FROM public.publications
+    WHERE id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    IF current_status <> 'published' OR previous_status <> 'superseded' THEN
+        RAISE EXCEPTION 'failed restore safety check changed publication status';
+    END IF;
+END
+$$;
+
+-- A new review for the current hash permits the restore.
+SET LOCAL ROLE service_role;
+UPDATE public.publications
+SET sha256 = repeat('b', 64)
+WHERE id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+SELECT * FROM public.review_restore_publication(
+    'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', repeat('b', 64),
+    '11111111-1111-4111-8111-111111111111'
+);
+SELECT * FROM public.restore_publication(
+    'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    '11111111-1111-4111-8111-111111111111'
+);
+RESET ROLE;
+
+DO $$
+BEGIN
+    IF (SELECT status FROM public.publications
+        WHERE id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb') <> 'published'
+       OR (SELECT status FROM public.publications
+           WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa') <> 'superseded' THEN
+        RAISE EXCEPTION 'freshly reviewed publication was not restored safely';
+    END IF;
+END
+$$;
+
+ROLLBACK;

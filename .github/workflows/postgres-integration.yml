@@ -1,0 +1,49 @@
+name: PostgreSQL integration
+
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  postgres-integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: integration-only-password
+          POSTGRES_DB: kaithangu_integration
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d kaithangu_integration"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply Supabase-like bootstrap
+        env:
+          PGPASSWORD: integration-only-password
+        run: >-
+          psql --host=localhost --username=postgres --dbname=kaithangu_integration
+          --set=ON_ERROR_STOP=1 --file=.github/integration/postgres_bootstrap.sql
+      - name: Apply migrations 001-005 in order
+        env:
+          PGPASSWORD: integration-only-password
+        run: |
+          psql --host=localhost --username=postgres --dbname=kaithangu_integration --set=ON_ERROR_STOP=1 --file=backend/migrations/001_publications.sql
+          psql --host=localhost --username=postgres --dbname=kaithangu_integration --set=ON_ERROR_STOP=1 --file=backend/migrations/002_publication_restoration.sql
+          psql --host=localhost --username=postgres --dbname=kaithangu_integration --set=ON_ERROR_STOP=1 --file=backend/migrations/003_publication_security.sql
+          psql --host=localhost --username=postgres --dbname=kaithangu_integration --set=ON_ERROR_STOP=1 --file=backend/migrations/004_restore_review_security.sql
+          psql --host=localhost --username=postgres --dbname=kaithangu_integration --set=ON_ERROR_STOP=1 --file=backend/migrations/005_restore_review_workflow.sql
+      - name: Run PostgreSQL security scenarios
+        env:
+          PGPASSWORD: integration-only-password
+        run: >-
+          psql --host=localhost --username=postgres --dbname=kaithangu_integration
+          --set=ON_ERROR_STOP=1 --file=.github/integration/postgres_security.sql
