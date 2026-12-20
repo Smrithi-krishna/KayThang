@@ -35,3 +35,5 @@ CREATE TABLE IF NOT EXISTS storage.buckets (
 );
 
 GRANT USAGE ON SCHEMA auth, storage TO service_role;
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
+    GRANT ALL ON TABLES TO postgres, anon, authenticated, service_role;

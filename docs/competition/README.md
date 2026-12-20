@@ -40,7 +40,7 @@ For a disposable Supabase test project, set the following values in `backend/.en
 - `PUBLIC_NOTICE_URL` — stable public webpage URL, not a PDF or signed link.
 - `FRONTEND_ORIGINS` — comma-separated local or approved HTTPS frontend origins.
 
-Disable public Auth sign-ups, provision a named test account, and set its server-managed `app_metadata.staff` value to `true`. Apply `backend/migrations/001_publications.sql`, then `backend/migrations/002_publication_restoration.sql` to the disposable project. Verify that `kaithangu-notices` is private before testing.
+Disable public Auth sign-ups, provision a named test account, and set its server-managed `app_metadata.staff` value to `true`. Apply migrations `backend/migrations/001_publications.sql` through `backend/migrations/008_restore_audit_write_permissions.sql` in order to the disposable project. Verify that `kaithangu-notices` is private before testing.
 
 Start the API:
 

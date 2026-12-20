@@ -104,6 +104,40 @@ BEGIN
         RAISE EXCEPTION 'service_role can directly TRUNCATE publications';
     EXCEPTION WHEN insufficient_privilege THEN NULL;
     END;
+
+    IF has_table_privilege(
+        'service_role', 'public.publication_events', 'INSERT,UPDATE,DELETE,TRUNCATE'
+    ) THEN
+        RAISE EXCEPTION 'service_role has direct publication_events write privileges';
+    END IF;
+    IF has_table_privilege(
+        'service_role', 'public.publication_restore_reviews', 'INSERT,UPDATE,DELETE,TRUNCATE'
+    ) THEN
+        RAISE EXCEPTION 'service_role has direct publication_restore_reviews write privileges';
+    END IF;
+
+    BEGIN
+        INSERT INTO public.publication_events (
+            id, publication_id, event_type, acted_by, occurred_at
+        ) VALUES (
+            9223372036854775000, 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+            'restored', '11111111-1111-4111-8111-111111111111', now()
+        );
+        RAISE EXCEPTION 'service_role can directly INSERT publication_events';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+    BEGIN
+        INSERT INTO public.publication_restore_reviews (
+            publication_id, publication_sha256, reviewed_by, reviewed_at,
+            previewed_by, previewed_at
+        ) VALUES (
+            'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', repeat('b', 64),
+            '11111111-1111-4111-8111-111111111111', now(),
+            '11111111-1111-4111-8111-111111111111', now()
+        );
+        RAISE EXCEPTION 'service_role can directly INSERT publication_restore_reviews';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
 END
 $$;
 RESET ROLE;
