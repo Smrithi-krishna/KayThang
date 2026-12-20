@@ -29,6 +29,13 @@ VALUES
         '11111111-1111-4111-8111-111111111111', now(),
         '11111111-1111-4111-8111-111111111111', now(),
         '11111111-1111-4111-8111-111111111111', now()
+    ),
+    (
+        'dddddddd-dddd-4ddd-8ddd-dddddddddddd', 'Abandoned preview notice', 'Test office',
+        'abandoned-preview.pdf', 'abandoned-preview.pdf', 10, repeat('e', 64), 'superseded',
+        '11111111-1111-4111-8111-111111111111', now(),
+        '11111111-1111-4111-8111-111111111111', now(),
+        '11111111-1111-4111-8111-111111111111', now()
     )
 ON CONFLICT (id) DO NOTHING;
 
@@ -201,11 +208,81 @@ DECLARE
     previous_status text;
 BEGIN
     SELECT status INTO current_status FROM public.publications
-    WHERE id = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    WHERE id = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
     SELECT status INTO previous_status FROM public.publications
     WHERE id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
     IF current_status <> 'published' OR previous_status <> 'superseded' THEN
         RAISE EXCEPTION 'failed restore changed the current publication';
+    END IF;
+END
+$$;
+
+-- Opening a preview without acknowledging it must not lock out another staff member.
+SET LOCAL ROLE service_role;
+SELECT * FROM public.preview_restore_publication(
+    'dddddddd-dddd-4ddd-8ddd-dddddddddddd', repeat('e', 64),
+    '11111111-1111-4111-8111-111111111111'
+);
+SELECT * FROM public.preview_restore_publication(
+    'dddddddd-dddd-4ddd-8ddd-dddddddddddd', repeat('e', 64),
+    '22222222-2222-4222-8222-222222222222'
+);
+RESET ROLE;
+
+SET LOCAL ROLE service_role;
+DO $$
+DECLARE
+    actual_message text;
+BEGIN
+    BEGIN
+        PERFORM public.acknowledge_restore_publication(
+            'dddddddd-dddd-4ddd-8ddd-dddddddddddd', repeat('e', 64),
+            '11111111-1111-4111-8111-111111111111'
+        );
+        RAISE EXCEPTION 'cancelled preview staff member retained restore ownership';
+    EXCEPTION WHEN SQLSTATE '23514' THEN
+        GET STACKED DIAGNOSTICS actual_message = MESSAGE_TEXT;
+        IF actual_message <> 'The restore review belongs to another staff member' THEN
+            RAISE EXCEPTION 'unexpected cancelled preview acknowledgement error: %', actual_message;
+        END IF;
+    END;
+END
+$$;
+SELECT * FROM public.acknowledge_restore_publication(
+    'dddddddd-dddd-4ddd-8ddd-dddddddddddd', repeat('e', 64),
+    '22222222-2222-4222-8222-222222222222'
+);
+DO $$
+DECLARE
+    actual_message text;
+BEGIN
+    BEGIN
+        PERFORM public.restore_publication(
+            'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+            '11111111-1111-4111-8111-111111111111'
+        );
+        RAISE EXCEPTION 'cancelled preview staff member restored the publication';
+    EXCEPTION WHEN SQLSTATE '23514' THEN
+        GET STACKED DIAGNOSTICS actual_message = MESSAGE_TEXT;
+        IF actual_message <> 'The restore review belongs to another staff member' THEN
+            RAISE EXCEPTION 'unexpected cancelled preview restore error: %', actual_message;
+        END IF;
+    END;
+END
+$$;
+SELECT * FROM public.restore_publication(
+    'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+    '22222222-2222-4222-8222-222222222222'
+);
+RESET ROLE;
+
+DO $$
+BEGIN
+    IF (SELECT status FROM public.publications
+        WHERE id = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd') <> 'published'
+       OR (SELECT status FROM public.publications
+           WHERE id = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc') <> 'superseded' THEN
+        RAISE EXCEPTION 'replacement reviewer could not safely restore after cancellation';
     END IF;
 END
 $$;
@@ -236,6 +313,10 @@ RESET ROLE;
 -- The correct hash records a fresh preview tied to the reviewing staff member and publication ID.
 SET LOCAL ROLE service_role;
 SELECT * FROM public.preview_restore_publication(
+    'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', repeat('b', 64),
+    '11111111-1111-4111-8111-111111111111'
+);
+SELECT * FROM public.acknowledge_restore_publication(
     'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', repeat('b', 64),
     '11111111-1111-4111-8111-111111111111'
 );
@@ -284,13 +365,6 @@ BEGIN
     END;
 END
 $$;
-RESET ROLE;
-
-SET LOCAL ROLE service_role;
-SELECT * FROM public.acknowledge_restore_publication(
-    'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', repeat('b', 64),
-    '11111111-1111-4111-8111-111111111111'
-);
 RESET ROLE;
 
 SET LOCAL ROLE service_role;
@@ -349,7 +423,7 @@ DECLARE
     previous_status text;
 BEGIN
     SELECT status INTO current_status FROM public.publications
-    WHERE id = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    WHERE id = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
     SELECT status INTO previous_status FROM public.publications
     WHERE id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
     IF current_status <> 'published' OR previous_status <> 'superseded' THEN
@@ -383,7 +457,7 @@ BEGIN
     IF (SELECT status FROM public.publications
         WHERE id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb') <> 'published'
        OR (SELECT status FROM public.publications
-           WHERE id = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc') <> 'superseded' THEN
+           WHERE id = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd') <> 'superseded' THEN
         RAISE EXCEPTION 'freshly reviewed publication was not restored safely';
     END IF;
 END
